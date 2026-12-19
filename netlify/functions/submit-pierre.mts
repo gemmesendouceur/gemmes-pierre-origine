@@ -1,4 +1,5 @@
 import type { Context, Config } from "@netlify/functions";
+import { createHash } from "node:crypto";
 
 const STONES = [
   { id: 1, name: 'Quartz rose', desc: 'Ta pierre d\'origine, c\'est le Quartz rose. Elle porte l\'énergie de la douceur inconditionnelle, celle qui enveloppe et rassure avant même d\'agir. Si cette pierre est ta base, ton essence profonde cherche à créer un espace sécurisant, pour toi comme pour les autres. C\'est une des fondations les plus douces à porter, mais elle soulève une question intéressante : cette douceur, est-ce que tu la donnes davantage que tu ne te permets de la recevoir?' },
@@ -36,7 +37,7 @@ const STONES = [
   { id: 33, name: 'Apophyllite', desc: 'Ta pierre d\'origine, c\'est l\'Apophyllite. Elle porte l\'énergie de la conscience élevée, celle qui cherche la pureté d\'intention avant l\'accomplissement. Si cette pierre est ta base, ton essence profonde a besoin d\'aligner ses actions avec quelque chose de plus grand qu\'elle-même. Une fondation aussi consciente amène une question : est-ce que ce que tu accomplis aujourd\'hui a vraiment du sens pour toi, ou c\'est accompli pour être vu?' },
 ];
 
-const BREVO_LIST_ID = 3;
+const BREVO_LIST_ID = 3; // Liste ADN Minéral (déclenche l'automatisation) : seulement si la case infolettre est cochée
 const BREVO_TEMPLATE_ID = 1; // ADN Minéral - 1. Révélation pierre d'origine
 const NOTIFY_EMAIL = "gemmesendouceur@gmail.com";
 const SENDER = { email: "gemmesendouceur@gmail.com", name: "Gemmes en douceur" };
@@ -78,6 +79,62 @@ function calculatePierreOrigine(prenoms: string, nomNaissance: string): number {
   return reduceToStoneRange(total);
 }
 
+
+function escapeHtml(str: string): string {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Courriel de secours, utilisé seulement si le modèle Brevo ne peut pas être envoyé en transactionnel.
+function fallbackStoneEmail(prenom: string, stone: { name: string; desc: string }): string {
+  return `
+  <div style="background:#FDF8F6;padding:32px 16px;font-family:Arial,sans-serif;color:#3a3a3a;">
+    <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #F5BEAC;border-radius:12px;padding:32px;">
+      <p style="font-size:16px;">Bonjour ${escapeHtml(prenom)},</p>
+      <p style="font-size:16px;">Merci d'avoir pris ce moment pour toi. Voici ta pierre d'origine :</p>
+      <h1 style="font-family:Georgia,serif;font-style:italic;font-weight:normal;color:#992174;font-size:28px;margin:24px 0 12px;">${escapeHtml(stone.name)}</h1>
+      <p style="font-size:16px;line-height:1.7;">${escapeHtml(stone.desc)}</p>
+      <p style="font-size:16px;margin-top:24px;">Au plaisir,<br>Edith<br>Gemmes en douceur</p>
+    </div>
+    <p style="max-width:560px;margin:16px auto 0;font-size:12px;color:#976356;text-align:center;">Gemmes en douceur · Sherbrooke, Québec</p>
+  </div>`;
+}
+
+// Inscription à l'infolettre (Mailchimp) avec confirmation par courriel : le statut « pending »
+// fait envoyer par Mailchimp le courriel de confirmation. Rien n'est fait si les variables manquent.
+async function inscrireInfolettre(courriel: string, prenom: string): Promise<string> {
+  const key = Netlify.env.get("MAILCHIMP_API_KEY");
+  const listId = Netlify.env.get("MAILCHIMP_LIST_ID");
+  if (!key || !listId) return "non configurée (variables Mailchimp absentes) : à inscrire à la main";
+  const dc = key.split("-").pop();
+  const hash = createHash("md5").update(courriel.trim().toLowerCase()).digest("hex");
+  const res = await fetch(`https://${dc}.api.mailchimp.com/3.0/lists/${listId}/members/${hash}`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Basic " + btoa("gemmes:" + key),
+    },
+    body: JSON.stringify({
+      email_address: courriel.trim(),
+      status_if_new: "pending",
+      merge_fields: { FNAME: prenom },
+      tags: ["Quiz pierre d'origine"],
+    }),
+  });
+  if (!res.ok) {
+    console.error("Erreur Mailchimp:", await res.text());
+    return "erreur Mailchimp : à vérifier";
+  }
+  const member = await res.json();
+  return member.status === "subscribed"
+    ? "déjà abonné·e"
+    : "courriel de confirmation envoyé (en attente)";
+}
+
 export default async (req: Request, context: Context) => {
   if (req.method !== "POST") {
     return new Response(JSON.stringify({ error: "Method not allowed" }), { status: 405 });
@@ -85,14 +142,11 @@ export default async (req: Request, context: Context) => {
 
   try {
     const body = await req.json();
-    const { prenoms, nomNaissance, dateNaissance, prenomContact, courriel, consentement } = body;
+    const { prenoms, nomNaissance, dateNaissance, prenomContact, courriel } = body;
+    const infolettre = body.infolettre === true;
 
     if (!prenoms || !nomNaissance || !dateNaissance || !prenomContact || !courriel) {
       return new Response(JSON.stringify({ error: "Champs manquants" }), { status: 400 });
-    }
-
-    if (!consentement) {
-      return new Response(JSON.stringify({ error: "Le consentement est requis" }), { status: 400 });
     }
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -109,7 +163,8 @@ export default async (req: Request, context: Context) => {
       return new Response(JSON.stringify({ error: "Configuration serveur manquante" }), { status: 500 });
     }
 
-    // 1. Créer/mettre à jour le contact dans Brevo + ajouter à la liste (déclenche l'automatisation)
+    // 1. Créer/mettre à jour le contact dans Brevo (prénom, courriel, pierre).
+    //    La liste ADN Minéral (qui déclenche l'automatisation) est ajoutée seulement si la case infolettre est cochée.
     const contactRes = await fetch("https://api.brevo.com/v3/contacts", {
       method: "POST",
       headers: {
@@ -123,7 +178,7 @@ export default async (req: Request, context: Context) => {
           PIERRE: stone.name,
           PIERRE_DESC: stone.desc,
         },
-        listIds: [BREVO_LIST_ID],
+        ...(infolettre ? { listIds: [BREVO_LIST_ID] } : {}),
         updateEnabled: true,
       }),
     });
@@ -134,7 +189,52 @@ export default async (req: Request, context: Context) => {
       return new Response(JSON.stringify({ error: "Erreur lors de l'enregistrement" }), { status: 502 });
     }
 
-    // 2. Notifier Edith par courriel (jamais le nom de naissance ni la date de naissance)
+    // 2. Case non cochée : la pierre est envoyée directement, en courriel transactionnel, avec le même modèle.
+    let livraison = "par l'automatisation Brevo (liste ADN Minéral)";
+    if (!infolettre) {
+      const tplRes = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "api-key": apiKey },
+        body: JSON.stringify({
+          to: [{ email: courriel, name: prenomContact }],
+          templateId: BREVO_TEMPLATE_ID,
+          params: { PRENOM: prenomContact, PIERRE: stone.name, PIERRE_DESC: stone.desc },
+        }),
+      });
+      livraison = "courriel transactionnel (modèle Brevo)";
+      if (!tplRes.ok) {
+        console.error("Erreur Brevo modèle transactionnel:", await tplRes.text());
+        const fbRes = await fetch("https://api.brevo.com/v3/smtp/email", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "api-key": apiKey },
+          body: JSON.stringify({
+            sender: SENDER,
+            replyTo: SENDER,
+            to: [{ email: courriel, name: prenomContact }],
+            subject: `Ta pierre d'origine : ${stone.name}`,
+            htmlContent: fallbackStoneEmail(prenomContact, stone),
+          }),
+        });
+        if (!fbRes.ok) {
+          console.error("Erreur Brevo courriel de secours:", await fbRes.text());
+          return new Response(JSON.stringify({ error: "Erreur lors de l'envoi de ta pierre" }), { status: 502 });
+        }
+        livraison = "courriel de secours (le modèle Brevo n'a pas pu être envoyé)";
+      }
+    }
+
+    // 3. Case cochée : inscription à l'infolettre avec confirmation par courriel.
+    let statutInfolettre = "non (case non cochée)";
+    if (infolettre) {
+      try {
+        statutInfolettre = await inscrireInfolettre(courriel, prenomContact);
+      } catch (e) {
+        console.error("Erreur infolettre:", e);
+        statutInfolettre = "erreur : à vérifier";
+      }
+    }
+
+    // 4. Notifier Edith par courriel (jamais le nom de naissance ni la date de naissance)
     await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: {
@@ -146,12 +246,13 @@ export default async (req: Request, context: Context) => {
         to: [{ email: NOTIFY_EMAIL }],
         subject: `Nouveau lead ADN Minéral : ${prenomContact}`,
         htmlContent: `
-          <p><strong>Prénom :</strong> ${prenomContact}</p>
-          <p><strong>Courriel :</strong> ${courriel}</p>
-          <p><strong>Pierre calculée :</strong> ${stone.name}</p>
+          <p><strong>Prénom :</strong> ${escapeHtml(prenomContact)}</p>
+          <p><strong>Courriel :</strong> ${escapeHtml(courriel)}</p>
+          <p><strong>Pierre calculée :</strong> ${escapeHtml(stone.name)}</p>
+          <p><strong>Pierre envoyée :</strong> ${livraison}</p>
+          <p><strong>Infolettre :</strong> ${statutInfolettre}</p>
         `,
       }),
-
     });
 
     return new Response(JSON.stringify({ success: true }), {
